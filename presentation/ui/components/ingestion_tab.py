@@ -1,48 +1,62 @@
-import dash_bootstrap_components as dbc
-from dash import html
-from presentation.ui.interfaces import AbstractPageView
+import re
+from typing import Tuple, Optional
+from datetime import datetime, timezone
 
-class IngestionTab(AbstractPageView):
-    """Générateur SRP-conforme de la vue d'Ingestion, de Validation et de Resampling."""
+class IngestionTabController:
+    """
+    Itération technique du contrôleur d'état UI pour le composant d'ingestion.
+    Isole la logique de validation et de formatage des vues front-end.
+    """
+    
+    SYMBOL_REGEX = re.compile(r"^[A-Z0-9]{3,20}$")
+    
+    def __init__(self):
+        self._is_locked: bool = False
 
-    def __init__(self, tab_id: str = "page-download"):
-        self._tab_id: str = tab_id
+    def is_locked(self) -> bool:
+        return self._is_locked
 
-    def build_layout(self) -> html.Div:
-        layout = html.Div([
-            html.P(
-                "Phase 1 : Téléchargement des bougies 15m Binance et rééchantillonnage multi-timeframe (Bronze & Silver).",
-                className="text-muted mt-3"
-            ),
-            html.Label("Symbole de Marché :", className="fw-bold mt-2"),
-            dbc.Input(
-                id="dl-symbol",
-                type="text",
-                value="BTCUSDT",
-                placeholder="Ex: BTCUSDT, ETHUSDT...",
-                className="mb-3"
-            ),
-            html.Label("Date de Début Historique :", className="fw-bold"),
-            dbc.Input(
-                id="dl-start",
-                type="text",
-                value="3 days ago UTC",
-                placeholder="Ex: 2026-01-01, 5 days ago UTC...",
-                className="mb-3"
-            ),
-            html.Label("Timeframes d'Échelle (séparés par virgules) :", className="fw-bold"),
-            dbc.Input(
-                id="dl-tfs",
-                type="text",
-                value="30m, 1h, 4h",
-                placeholder="Ex: 30m, 1h, 4h...",
-                className="mb-4"
-            ),
-            dbc.Button(
-                "Lancer Téléchargement & Rééchantillonnage",
-                id="btn-dl-run",
-                color="success",
-                className="w-100 py-2 fw-bold"
-            )
-        ], className="p-3")
-        return layout
+    def lock_ui(self) -> None:
+        self._is_locked = True
+
+    def unlock_ui(self) -> None:
+        self._is_locked = False
+
+    def validate_symbol(self, symbol: str) -> Tuple[bool, str]:
+        """
+        Valide la syntaxe du symbole par expression régulière stricte.
+        """
+        if not symbol:
+            return False, "Le symbole ne peut pas être vide."
+            
+        if not self.SYMBOL_REGEX.match(symbol):
+            return False, "Syntaxe invalide. Utilisez uniquement des lettres majuscules et des chiffres (3 à 20 caractères)."
+            
+        return True, ""
+
+    def parse_date_range(
+        self, 
+        start_iso: str, 
+        end_iso: Optional[str]
+    ) -> Tuple[datetime, datetime]:
+        """
+        Extrait les objets datetime à partir de chaînes ISO8601.
+        Injecte la date système UTC actuelle si la date de fin est omise.
+        """
+        try:
+            start_date = datetime.fromisoformat(start_iso.replace('Z', '+00:00'))
+        except ValueError:
+            raise ValueError(f"Format de date de début invalide: {start_iso}")
+
+        if end_iso:
+            try:
+                end_date = datetime.fromisoformat(end_iso.replace('Z', '+00:00'))
+            except ValueError:
+                raise ValueError(f"Format de date de fin invalide: {end_iso}")
+        else:
+            end_date = datetime.now(timezone.utc)
+
+        if start_date >= end_date:
+            raise ValueError("La date de début doit être strictement antérieure à la date de fin.")
+
+        return start_date, end_date
