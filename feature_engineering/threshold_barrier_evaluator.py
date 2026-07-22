@@ -1,52 +1,50 @@
 import pandas as pd
+import numpy as np
+from typing import List, Dict, Any
 
-def evaluate_threshold_barriers(silver_df: pd.DataFrame, analysis_horizon: int, threshold_pct: float) -> pd.DataFrame:
-    """Évalue vectoriellement si les prix franchissent des barrières en pourcentage par rapport au prix de clôture.
+class ThresholdBarrierEvaluator:
+    
+    def evaluate(
+        self, 
+        df: pd.DataFrame, 
+        horizons: List[int], 
+        variations: List[float]
+    ) -> Dict[int, Dict[float, Dict[str, Any]]]:
+        if df.empty or 'Close' not in df.columns or 'High' not in df.columns:
+            return {}
 
-    Args:
-        silver_df (pd.DataFrame): DataFrame contenant les colonnes 'high', 'low', 'close'.
-        analysis_horizon (int): Horizon de scan prospectif (de t à t+horizon).
-        threshold_pct (float): Seuil de variation en pourcentage (ex: 1.5 pour 1.5%).
+        results: Dict[int, Dict[float, Dict[str, Any]]] = {}
+        close_prices = df['Close'].values
 
-    Returns:
-        pd.DataFrame: DataFrame enrichi des colonnes de franchissement booléen.
-    """
-    if silver_df.empty:
-        raise ValueError("Impossible d'évaluer des barrières sur un DataFrame vide.")
-    if analysis_horizon <= 0:
-        raise ValueError(f"L'horizon doit être strictement positif. Obtenu : {analysis_horizon}")
-    if threshold_pct <= 0.0:
-        raise ValueError(f"Le seuil de variation doit être strictement supérieur à 0.0. Obtenu : {threshold_pct}")
+        for horizon in horizons:
+            results[horizon] = {}
+            future_highs = df['High'].shift(-horizon).values
+            valid_mask = ~np.isnan(future_highs)
+            
+            valid_close = close_prices[valid_mask]
+            valid_future_highs = future_highs[valid_mask]
+            total_valid = len(valid_close)
 
-    required_cols = {"high", "low", "close"}
-    if not required_cols.issubset(silver_df.columns):
-        raise ValueError(f"Colonnes requises manquantes. Requis : {required_cols}")
+            for variation in variations:
+                if total_valid == 0:
+                    results[horizon][variation] = {
+                        'contingencyCountTrue': 0,
+                        'contingencyCountFalse': 0,
+                        'probability': 0.0
+                    }
+                    continue
 
-    df = silver_df.copy()
-    close_prices = df["close"]
+                threshold = valid_close * (1.0 + (variation / 100.0))
+                condition_met = valid_future_highs >= threshold
+                
+                count_true = int(np.sum(condition_met))
+                count_false = int(total_valid - count_true)
+                probability = float((count_true / total_valid) * 100.0)
 
-    # Inversion de l'ordre pour le calcul vectorisé des extrema futurs (de t à t+horizon)
-    reversed_high = df["high"].iloc[::-1]
-    reversed_low = df["low"].iloc[::-1]
+                results[horizon][variation] = {
+                    'contingencyCountTrue': count_true,
+                    'contingencyCountFalse': count_false,
+                    'probability': probability
+                }
 
-    # Fenêtre glissante future de taille horizon+1 (incluant t)
-    f_high_h = reversed_high.rolling(window=analysis_horizon + 1, min_periods=analysis_horizon + 1).max().iloc[::-1]
-    f_low_h = reversed_low.rolling(window=analysis_horizon + 1, min_periods=analysis_horizon + 1).min().iloc[::-1]
-
-    # Arrondi de tolérance aux flottants (8 décimales) pour fiabiliser les comparaisons strictes
-    upper_barrier = (close_prices * (1.0 + threshold_pct / 100.0)).round(8)
-    lower_barrier = (close_prices * (1.0 - threshold_pct / 100.0)).round(8)
-
-    col_up = f"barrier_up_h{analysis_horizon}_t{threshold_pct}"
-    col_down = f"barrier_down_h{analysis_horizon}_t{threshold_pct}"
-
-    # Évaluation booléenne vectorisée
-    df[col_up] = f_high_h.round(8) > upper_barrier
-    df[col_down] = f_low_h.round(8) < lower_barrier
-
-    # Forcer la valeur à False ou NaN si l'extrême prospectif est absent (proche de la fin de série)
-    missing_mask = f_high_h.isna()
-    df.loc[missing_mask, col_up] = False
-    df.loc[missing_mask, col_down] = False
-
-    return df
+        return results
