@@ -1,30 +1,29 @@
 import pandas as pd
+import numpy as np
 
-def calculate_intraday_candle_deviations(silver_df: pd.DataFrame) -> pd.DataFrame:
-    """Calcule les écarts relatifs d'un intervalle de prix intra-bougie par rapport à l'ouverture.
+class IntradayDeviationCalculator:
 
-    Args:
-        silver_df (pd.DataFrame): DataFrame contenant au moins les colonnes 'open', 'high', 'low', 'close'.
+    def __init__(self, expected_tf_minutes: int):
+        self._expected_delta = pd.Timedelta(minutes=expected_tf_minutes)
 
-    Returns:
-        pd.DataFrame: DataFrame enrichi des colonnes d'écarts intraday.
-    """
-    if silver_df.empty:
-        raise ValueError("Impossible de calculer des déviations sur un DataFrame vide.")
+    def calculate(self, df: pd.DataFrame) -> pd.DataFrame:
+        if df.empty:
+            return pd.DataFrame()
 
-    required_cols = {"open", "high", "low", "close"}
-    if not required_cols.issubset(silver_df.columns):
-        raise ValueError(f"Colonnes requises manquantes. Requis : {required_cols}")
+        self._validate_continuity(df)
 
-    df = silver_df.copy()
+        deviations = pd.DataFrame(index=df.index)
+        
+        deviations['openToHighPct'] = ((df['High'] - df['Open']) / df['Open']) * 100
+        deviations['openToLowPct'] = ((df['Low'] - df['Open']) / df['Open']) * 100
+        deviations['closeToOpenPct'] = ((df['Close'] - df['Open']) / df['Open']) * 100
 
-    # Protection contre la division par zéro ou prix aberrants négatifs
-    open_prices = df["open"].copy()
-    open_prices = open_prices.clip(lower=1e-8)
+        deviations = deviations.replace([np.inf, -np.inf], np.nan).dropna()
 
-    # Calcul vectorisé des déviations intraday
-    df["dev_high"] = (df["high"] / open_prices) - 1.0
-    df["dev_low"] = (df["low"] / open_prices) - 1.0
-    df["dev_close"] = (df["close"] / open_prices) - 1.0
+        return deviations.tail(500)
 
-    return df
+    def _validate_continuity(self, df: pd.DataFrame) -> None:
+        if len(df) > 1:
+            deltas = df.index.to_series().diff().iloc[1:]
+            if not (deltas == self._expected_delta).all():
+                raise ValueError("Rupture de continuité temporelle détectée dans l'index.")
