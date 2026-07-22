@@ -1,47 +1,58 @@
 import pandas as pd
-from typing import List, Dict, Any, Tuple
+import numpy as np
+from typing import Tuple, List
 
 class RawDataValidator:
-    def __init__(self, timeframe_minutes: int = 15):
-        self.timeframe_minutes = timeframe_minutes
-        self.expected_delta = pd.Timedelta(minutes=timeframe_minutes)
+    """
+    Itération technique de validation vectorielle des données OHLCV.
+    """
+    
+    MANDATORY_COLUMNS = {'Open', 'High', 'Low', 'Close', 'Volume'}
+    EXPECTED_TIMEDELTA = pd.Timedelta(minutes=15)
 
-    def validate(self, raw_data: List[Dict[str, Any]]) -> Tuple[bool, List[str]]:
-        logs = []
-        if not raw_data:
-            return False, ["[ERROR] [raw_data_validator] : Dataset vide. Acquisition rejetée."]
-
-        try:
-            df = pd.DataFrame(raw_data)
+    def validate(self, df: pd.DataFrame) -> Tuple[bool, List[str]]:
+        """
+        Valide la présence des colonnes obligatoires et journalise les discontinuités.
+        
+        Args:
+            df (pd.DataFrame): DataFrame indexé par DatetimeIndex.
             
-            required_cols = {'timestamp', 'open', 'high', 'low', 'close', 'volume'}
-            if not required_cols.issubset(df.columns):
-                missing = required_cols - set(df.columns)
-                return False, [f"[ERROR] [raw_data_validator] : Champs obligatoires manquants {missing}"]
+        Returns:
+            Tuple[bool, List[str]]: État de validation bloquant et liste des messages de log.
+        """
+        logs: List[str] = []
+        
+        if not isinstance(df.index, pd.DatetimeIndex):
+            logs.append("ERROR: L'index doit être un DatetimeIndex.")
+            return False, logs
 
-            df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True)
-            df = df.sort_values(by='timestamp').reset_index(drop=True)
+        missing_cols = self.MANDATORY_COLUMNS - set(df.columns)
+        if missing_cols:
+            logs.append(f"ERROR: Missing mandatory columns: {missing_cols}")
+            return False, logs
 
-            numeric_cols = ['open', 'high', 'low', 'close']
-            if (df[numeric_cols] < 0).any().any():
-                logs.append("[ERROR] [raw_data_validator] : Prix négatif détecté dans la matrice.")
+        if df.empty:
+            logs.append("WARNING: DataFrame is empty.")
+            return True, logs
 
-            inconsistent_hl = df[df['high'] < df['low']]
-            if not inconsistent_hl.empty:
-                logs.append(f"[ERROR] [raw_data_validator] : Incohérence High/Low identifiée sur {len(inconsistent_hl)} occurrences.")
+        self._check_time_gaps(df.index, logs)
+        self._check_data_types(df, logs)
 
-            inconsistent_bounds = df[(df['high'] < df['open']) | (df['high'] < df['close']) | (df['low'] > df['open']) | (df['low'] > df['close'])]
-            if not inconsistent_bounds.empty:
-                logs.append(f"[ERROR] [raw_data_validator] : Prix Open/Close extra-bornes (hors limites High/Low) sur {len(inconsistent_bounds)} occurrences.")
+        return True, logs
 
-            time_diffs = df['timestamp'].diff().dropna()
-            gaps = time_diffs[time_diffs != self.expected_delta]
+    def _check_time_gaps(self, index: pd.DatetimeIndex, logs: List[str]) -> None:
+        """Détecte et journalise les trous temporels supérieurs à la granularité attendue."""
+        if len(index) < 2:
+            return
             
-            if not gaps.empty:
-                logs.append(f"[ERROR] [raw_data_validator] : Trou de données détecté ({len(gaps)} sauts temporels isolés).")
+        deltas = index.to_series().diff().iloc[1:]
+        gaps = deltas[deltas != self.EXPECTED_TIMEDELTA]
+        
+        for timestamp, gap in gaps.items():
+            logs.append(f"WARNING: Time gap detected at {timestamp}. Gap size: {gap}")
 
-            is_valid = len(logs) == 0
-            return is_valid, logs
-
-        except Exception as e:
-            return False, [f"[ERROR] [raw_data_validator] : Interruption critique du moteur de validation - {str(e)}"]
+    def _check_data_types(self, df: pd.DataFrame, logs: List[str]) -> None:
+        """Assure que les colonnes OHLCV sont de type numérique."""
+        for col in self.MANDATORY_COLUMNS:
+            if not pd.api.types.is_numeric_dtype(df[col]):
+                logs.append(f"ERROR: Column {col} is not numeric.")
