@@ -1,58 +1,58 @@
-import dash_bootstrap_components as dbc
-from dash import html
-from presentation.ui.interfaces import AbstractPageView
+from typing import Dict, Any
+from analytics.matrix_combiner import LocalMatrixFilter
 
-class ThresholdAnalysisTab(AbstractPageView):
-    """Générateur de la vue d'Évaluation des franchissements de seuils (barrières booléennes et synthèses)."""
+class ThresholdAnalysisTabController:
+    
+    def __init__(self, matrix_filter: LocalMatrixFilter):
+        self._filter = matrix_filter
+        self._raw_matrix: Dict[int, Dict[float, Dict[str, Any]]] = {}
+        self._filtered_matrix: Dict[int, Dict[float, Dict[str, Any]]] = {}
+        self._min_horizon: int = 1
+        self._max_horizon: int = 50
+        self._min_variation: float = 0.1
+        self._max_variation: float = 10.0
 
-    def __init__(self, tab_id: str = "page-threshold"):
-        self._tab_id: str = tab_id
+    def set_raw_matrix(self, raw_matrix: Dict[int, Dict[float, Dict[str, Any]]]) -> None:
+        self._raw_matrix = raw_matrix
+        self._apply_filters()
 
-    def build_layout(self) -> html.Div:
-        layout = html.Div([
-            html.P(
-                "Phase 3 : Évaluation booléenne du franchissement de seuils de variation par rapport au prix de Clôture.",
-                className="text-muted mt-3"
-            ),
-            html.Label("Symbole Associé (Déjà Ingesté) :", className="fw-bold mt-2"),
-            dbc.Input(
-                id="thresh-symbol",
-                type="text",
-                value="BTCUSDT",
-                placeholder="Ex: BTCUSDT...",
-                className="mb-3"
-            ),
-            html.Label("Timeframes à Analyser (séparés par virgules) :", className="fw-bold"),
-            dbc.Input(
-                id="thresh-tfs",
-                type="text",
-                value="1h, 4h",
-                placeholder="Ex: 1h, 4h...",
-                className="mb-3"
-            ),
-            html.Label("Horizon de Scan (nombre de bougies) :", className="fw-bold"),
-            dbc.Input(
-                id="thresh-horizon",
-                type="number",
-                value=12,
-                step=1,
-                min=1,
-                className="mb-3"
-            ),
-            html.Label("Seuil de variation de prix (%) :", className="fw-bold"),
-            dbc.Input(
-                id="thresh-pct",
-                type="number",
-                value=1.5,
-                step=0.1,
-                min=0.1,
-                className="mb-4"
-            ),
-            dbc.Button(
-                "Lancer l'Analyse des Seuils",
-                id="btn-thresh-run",
-                color="danger",
-                className="w-100 py-2 fw-bold"
-            )
-        ], className="p-3")
-        return layout
+    def is_matrix_loaded(self) -> bool:
+        return len(self._raw_matrix) > 0
+
+    def update_filters(
+        self, 
+        min_horizon: int, 
+        max_horizon: int, 
+        min_variation: float, 
+        max_variation: float
+    ) -> None:
+        self._min_horizon = min_horizon
+        self._max_horizon = max_horizon
+        self._min_variation = min_variation
+        self._max_variation = max_variation
+        self._apply_filters()
+
+    def get_filtered_matrix(self) -> Dict[int, Dict[float, Dict[str, Any]]]:
+        return self._filtered_matrix
+
+    def handle_cell_hover(self, horizon: int, variation: float) -> Dict[str, int]:
+        try:
+            return self._filter.extract_contingency(self._raw_matrix, horizon, variation)
+        except KeyError:
+            return {
+                'contingencyCountTrue': 0,
+                'contingencyCountFalse': 0
+            }
+
+    def _apply_filters(self) -> None:
+        if not self._raw_matrix:
+            self._filtered_matrix = {}
+            return
+            
+        self._filtered_matrix = self._filter.filter_matrix(
+            self._raw_matrix,
+            self._min_horizon,
+            self._max_horizon,
+            self._min_variation,
+            self._max_variation
+        )
