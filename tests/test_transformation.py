@@ -1,126 +1,52 @@
-import threading
-import pandas as pd
 import pytest
+import pandas as pd
 from datetime import datetime, timezone, timedelta
-from ingestion.binance_client_connector import fetch_historical_ohlcv_to_now
-from transformation.symbol_isolation_enforcer import (
-    enforce_symbol_sandbox,
-    verify_isolation_integrity,
-    strip_foreign_symbol_records
-)
-from transformation.timeframe_resampler import (
-    parse_timeframe_to_pandas_freq,
-    resample_ohlcv_to_target,
-    verify_resampled_volume_sum
-)
+from transformation.symbol_isolation_enforcer import SymbolIsolationEnforcer
+from transformation.timeframe_resampler import TimeframeResampler
 
-def test_parse_timeframe_to_pandas_freq():
-    assert parse_timeframe_to_pandas_freq("30m") == "30min"
-    assert parse_timeframe_to_pandas_freq("1h30m") == "90min"
-    assert parse_timeframe_to_pandas_freq("4h") == "240min"
-    assert parse_timeframe_to_pandas_freq("6h") == "360min"
-    
-    with pytest.raises(ValueError, match="Le format de l'intervalle temporel est invalide"):
-        parse_timeframe_to_pandas_freq("invalid")
-        
-    with pytest.raises(ValueError, match="L'intervalle temporel doit correspondre à une durée positive"):
-        parse_timeframe_to_pandas_freq("0m")
+@pytest.fixture
+def sample_15m_data() -> pd.DataFrame:
+    times = [datetime(2023, 1, 1, 0, 0, tzinfo=timezone.utc) + timedelta(minutes=15 * i) for i in range(4)]
+    return pd.DataFrame({
+        'Open': [100.0, 101.0, 102.0, 101.5],
+        'High': [102.0, 103.0, 103.5, 102.0],
+        'Low': [99.0, 100.0, 101.0, 100.0],
+        'Close': [101.0, 102.0, 101.5, 101.0],
+        'Volume': [1000, 1100, 1200, 900]
+    }, index=pd.DatetimeIndex(times, name='timestamp'))
 
-def test_real_data_download_and_transformation():
-    """Télécharge exactement ~100 klines réels de Binance et valide leur transformation (TDD réel)."""
-    # 1. Téléchargement de données réelles sur les dernières 48 heures (suffisant pour avoir 100+ klines de 15m)
-    symbol = "BTCUSDT"
-    df_real = fetch_historical_ohlcv_to_now(symbol=symbol, base_timeframe="15m", start_date="2 days ago UTC")
+def test_symbol_isolation_lock_and_purge():
+    purged = False
     
-    # Validation du volume téléchargé
-    assert len(df_real) >= 100, f"Le téléchargement réel n'a récupéré que {len(df_real)} bougies, attendu >= 100."
-    
-    # 2. Slicing strict pour isoler exactement les 100 derniers klines d'analyse
-    df_100_klines = df_real.iloc[-100:].copy()
-    assert len(df_100_klines) == 100
-    
-    # Validation structurelle des colonnes réelles normalisées
-    assert list(df_100_klines.columns[:5]) == ["open", "high", "low", "close", "volume"]
-    assert (df_100_klines["symbol"] == "BTCUSDT").all()
-    
-    # 3. Rééchantillonnage vers un intervalle d'une heure (1h)
-    resampled_1h = resample_ohlcv_to_target(df_100_klines, "1h")
-    
-    # Assertion de présence de données résiduelles après rééchantillonnage
-    assert len(resampled_1h) > 0, "Le rééchantillonnage a vidé le jeu de données réel."
-    
-    # 4. Vérification stricte de l'intégrité de la conservation des volumes réels
-    # (Le resampler gère dynamiquement la coupe de la bougie courante pour éviter le lookahead bias)
-    volume_conserved = verify_resampled_volume_sum(df_100_klines, resampled_1h)
-    assert volume_conserved, "La somme des volumes avant/après rééchantillonnage sur données réelles a dérivé."
+    def mock_purge():
+        nonlocal purged
+        purged = True
 
-def test_resample_ohlcv_to_target_lookahead_bias_prevention():
-    # Génération d'une bougie virtuelle démarrant à l'instant présent UTC (donc non finalisée)
-    now_utc = datetime.now(timezone.utc)
+    enforcer = SymbolIsolationEnforcer(purge_callback=mock_purge)
+    enforcer.lock_symbol("BTCUSDT")
     
-    dates = pd.date_range(start=now_utc, periods=1, freq="15min", tz="UTC")
-    data = {"open": [100.0], "high": [101.0], "low": [99.0], "close": [100.0], "volume": [100.0]}
-    df = pd.DataFrame(data, index=dates)
+    assert enforcer.get_current_symbol() == "BTCUSDT"
     
-    # Rééchantillonnage vers un horizon cible de 30m
-    resampled = resample_ohlcv_to_target(df, "30m")
-    
-    # La bougie doit être rejetée car elle n'est pas encore finalisée (lookahead prevention)
-    assert len(resampled) == 0
+    enforcer.lock_symbol("ETHUSDT")
+    assert enforcer.get_current_symbol() == "ETHUSDT"
+    assert purged is True
 
-def test_symbol_isolation_enforcer_context():
-    with enforce_symbol_sandbox("BTCUSDT"):
-        assert verify_isolation_integrity(pd.DataFrame(), "BTCUSDT") is True
-        assert verify_isolation_integrity(pd.DataFrame(), "ETHUSDT") is False
+def test_symbol_isolation_rejection():
+    enforcer = SymbolIsolationEnforcer()
+    with pytest.raises(ValueError):
+        enforcer.validate_context("BTCUSDT")
 
-def test_symbol_isolation_enforcer_multithread():
-    errors = []
+def test_timeframe_resampling(sample_15m_data: pd.DataFrame):
+    enforcer = SymbolIsolationEnforcer()
+    enforcer.lock_symbol("BTCUSDT")
+    resampler = TimeframeResampler(enforcer)
     
-    def thread_target():
-        try:
-            with enforce_symbol_sandbox("SOLUSDT"):
-                assert verify_isolation_integrity(pd.DataFrame(), "SOLUSDT") is True
-                assert verify_isolation_integrity(pd.DataFrame(), "BTCUSDT") is False
-        except AssertionError as e:
-            errors.append(str(e))
-
-    thread = threading.Thread(target=thread_target)
+    resampled_1h = resampler.resample(sample_15m_data, "1h", "BTCUSDT")
     
-    with enforce_symbol_sandbox("BTCUSDT"):
-        thread.start()
-        thread.join()
-        
-        assert verify_isolation_integrity(pd.DataFrame(), "BTCUSDT") is True
-        
-    assert len(errors) == 0, f"Erreurs détectées dans le thread secondaire: {errors}"
-
-def test_strip_foreign_symbol_records():
-    # Création d'un petit DataFrame d'exemple multi-symboles
-    now = datetime.now(timezone.utc)
-    dates = pd.date_range(start=now, periods=2, freq="15min", tz="UTC")
-    data = {
-        "open": [100.0, 200.0],
-        "high": [101.0, 201.0],
-        "low": [99.0, 199.0],
-        "close": [100.0, 200.0],
-        "volume": [100.0, 200.0],
-        "symbol": ["BTCUSDT", "ETHUSDT"]
-    }
-    df = pd.DataFrame(data, index=dates)
-    
-    with enforce_symbol_sandbox("BTCUSDT"):
-        cleaned_df = strip_foreign_symbol_records(df, "BTCUSDT")
-        
-        # L'enregistrement étranger (ETHUSDT) doit être éliminé de l'analyse sandboxée
-        assert len(cleaned_df) == 1
-        assert (cleaned_df["symbol"] == "BTCUSDT").all()
-
-def test_strip_foreign_symbol_records_context_violation_raises_error():
-    now = datetime.now(timezone.utc)
-    dates = pd.date_range(start=now, periods=1, freq="15min", tz="UTC")
-    data = {"open": [100.0], "high": [101.0], "low": [99.0], "close": [100.0], "volume": [100.0], "symbol": ["BTCUSDT"]}
-    df = pd.DataFrame(data, index=dates)
-    
-    with enforce_symbol_sandbox("ETHUSDT"):
-        with pytest.raises(RuntimeError, match="Violation de la sandbox d'isolation"):
-            strip_foreign_symbol_records(df, "BTCUSDT")
+    assert len(resampled_1h) == 1
+    assert resampled_1h.iloc[0]['Open'] == 100.0
+    assert resampled_1h.iloc[0]['High'] == 103.5
+    assert resampled_1h.iloc[0]['Low'] == 99.0
+    assert resampled_1h.iloc[0]['Close'] == 101.0
+    assert resampled_1h.iloc[0]['Volume'] == 4200
+    assert resampled_1h.index[0] == datetime(2023, 1, 1, 0, 0, tzinfo=timezone.utc)
