@@ -1,67 +1,61 @@
-import matplotlib
-# Configuration du backend matplotlib en mode non-interactif (sans interface graphique locale)
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import seaborn as sns
 import pandas as pd
-from pathlib import Path
+from typing import Dict, Any
 
-def render_run_visualizations(combined_df: pd.DataFrame, run_dir: Path) -> Path:
-    """Génère et sauvegarde des heatmaps de probabilité de franchissement de barrière pour chaque timeframe.
+class ChartRenderer:
+    
+    def __init__(self):
+        self._base_layout = {
+            "paper_bgcolor": "#222831",
+            "plot_bgcolor": "#393E46",
+            "font": {"color": "#DFD0B8"},
+            "xaxis": {
+                "gridcolor": "#948979",
+                "zerolinecolor": "#948979"
+            },
+            "yaxis": {
+                "gridcolor": "#948979",
+                "zerolinecolor": "#948979"
+            },
+            "margin": {"l": 40, "r": 40, "t": 40, "b": 40}
+        }
 
-    Args:
-        combined_df (pd.DataFrame): Matrice statistique unifiée unie (Gold).
-        run_dir (Path): Dossier racine du run actif pour sauvegarder les images.
+    def create_ohlc_figure(self, df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
+        x_data = [] if df.empty else df.index.astype(str).tolist()
+        
+        trace = {
+            "type": "candlestick",
+            "x": x_data,
+            "open": [] if df.empty else df['Open'].tolist(),
+            "high": [] if df.empty else df['High'].tolist(),
+            "low": [] if df.empty else df['Low'].tolist(),
+            "close": [] if df.empty else df['Close'].tolist(),
+            "name": symbol
+        }
+        
+        layout = self._base_layout.copy()
+        layout["title"] = f"{symbol} - OHLC (15m)"
+        layout["xaxis"]["rangeslider"] = {"visible": False}
+        
+        return {
+            "data": [trace],
+            "layout": layout
+        }
 
-    Returns:
-        Path: Le dossier de sauvegarde des graphiques ('charts/').
-    """
-    if combined_df.empty:
-        raise ValueError("Le DataFrame combiné fourni pour le rendu graphique est vide.")
-
-    charts_dir = run_dir / "charts"
-    charts_dir.mkdir(parents=True, exist_ok=True)
-
-    # Récupération des timeframes uniques représentés dans le jeu Gold
-    df_reset = combined_df.reset_index()
-    timeframes = df_reset["timeframe"].unique()
-
-    for tf in timeframes:
-        for direction in ["up", "down"]:
-            # Filtrage des métriques de franchissement de barrières de la direction sélectionnée
-            metric_label = f"barrier_{direction}"
-            tf_mask = (df_reset["timeframe"] == tf) & (df_reset["metric"] == metric_label)
-            df_sub = df_reset[tf_mask]
-
-            if df_sub.empty:
-                continue
-
-            # Pivotement pour construire la grille 2D (Axe Y: Horizon, Axe X: Seuil)
-            pivot_grid = df_sub.pivot(index="horizon", columns="threshold", values="value")
-
-            if pivot_grid.empty:
-                continue
-
-            # Tracé du graphique de heatmap
-            plt.figure(figsize=(10, 6))
-            sns.heatmap(
-                pivot_grid,
-                annot=True,
-                fmt=".4f",
-                cmap="RdYlGn" if direction == "up" else "RdYlGn_r",
-                vmin=0.0,
-                vmax=1.0,
-                cbar_kws={"label": "Probabilité Empirique"}
-            )
-
-            plt.title(f"Probabilité de franchissement {direction.upper()} - Timeframe {tf.upper()}")
-            plt.xlabel("Seuil de variation (%)")
-            plt.ylabel("Horizon prospectif (nb bougies)")
-            plt.tight_layout()
-
-            # Sauvegarde physique sans affichage de fenêtre locale
-            output_file = charts_dir / f"heatmap_{tf}_{direction}.png"
-            plt.savefig(output_file, dpi=150)
-            plt.close()
-
-    return charts_dir
+    def create_volume_figure(self, df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
+        x_data = [] if df.empty else df.index.astype(str).tolist()
+        
+        trace = {
+            "type": "bar",
+            "x": x_data,
+            "y": [] if df.empty else df['Volume'].tolist(),
+            "name": "Volume",
+            "marker": {"color": "#DFD0B8"}
+        }
+        
+        layout = self._base_layout.copy()
+        layout["title"] = f"{symbol} - Distribution des Volumes"
+        
+        return {
+            "data": [trace],
+            "layout": layout
+        }
