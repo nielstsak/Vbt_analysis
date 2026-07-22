@@ -1,133 +1,59 @@
 import pytest
 import pandas as pd
-from pathlib import Path
 from datetime import datetime, timezone, timedelta
-import json
-from ingestion.raw_data_validator import validate_ingested_data, IngestionValidationReport
-from orchestrator.cli_controller import (
-    bind_ui_payload_to_config,
-    register_execution_hook,
-    clear_execution_hooks,
-    get_registered_hooks
-)
-from orchestrator.pipeline_executor import run_custom_analysis_flow
+from pathlib import Path
+
+from ingestion.raw_data_validator import RawDataValidator
+from data_management.storage_gateway import BronzeStorageGateway
+from orchestrator.pipeline_executor import IngestionPipeline
 
 @pytest.fixture
-def raw_test_df() -> pd.DataFrame:
-    """Génère un DataFrame brut intégrant une inversion volontaire de prix et une bougie ouverte."""
-    now = datetime.now(timezone.utc)
-    start_time = now - timedelta(hours=3)
-    start_time = start_time.replace(minute=0, second=0, microsecond=0)
-    
-    # 13 bougies régulières + 1 bougie ouverte dans le futur
-    dates = pd.date_range(start=start_time, periods=14, freq="15min", tz="UTC")
-    data = {
-        "open": [100.0] * 14,
-        "high": [105.0] * 14,
-        "low": [95.0] * 14,
-        "close": [100.0] * 14,
-        "volume": [1000.0] * 14
-    }
-    # Forçage d'une inversion High < Low sur la première bougie indexée
-    data["high"][0] = 90.0
-    data["low"][0] = 110.0
-    
-    # Rallonger le dernier élément pour forcer le rejet de bougie ouverte (lookahead prevention)
-    dates_list = list(dates)
-    dates_list[-1] = now + timedelta(minutes=5)
-    
-    df = pd.DataFrame(data, index=dates_list)
-    df.index.name = "timestamp"
-    return df
+def valid_ohlcv_data() -> pd.DataFrame:
+    base_time = datetime(2023, 1, 1, 0, 0, tzinfo=timezone.utc)
+    times = [base_time + timedelta(minutes=15 * i) for i in range(5)]
+    return pd.DataFrame({
+        'Open': [100.0, 101.0, 102.0, 101.5, 103.0],
+        'High': [102.0, 103.0, 103.5, 102.0, 105.0],
+        'Low': [99.0, 100.0, 101.0, 100.0, 102.0],
+        'Close': [101.0, 102.0, 101.5, 103.0, 104.0],
+        'Volume': [1000, 1100, 1200, 900, 1500]
+    }, index=pd.DatetimeIndex(times, name='timestamp'))
 
-def test_raw_data_validator_repairs_and_drops_open(raw_test_df: pd.DataFrame):
-    cleaned_df, report = validate_ingested_data(raw_test_df)
-    
-    # 1. Vérification que la dernière bougie ouverte est écartée
-    assert len(cleaned_df) == 13
-    
-    # 2. Vérification que l'inversion High < Low est réparée par permutation
-    assert report.price_inversions == 1
-    assert report.repaired_records == 1
-    
-    # Première bougie à l'index 0 doit avoir High = 110 et Low = 90
-    assert cleaned_df["high"].iloc[0] == 110.0
-    assert cleaned_df["low"].iloc[0] == 90.0
+@pytest.fixture
+def pipeline(tmp_path: Path) -> IngestionPipeline:
+    validator = RawDataValidator()
+    storage = BronzeStorageGateway(base_path=tmp_path)
+    return IngestionPipeline(validator, storage)
 
-def test_cli_controller_payload_binding(tmp_path: Path):
-    payload = {
-        "workspace_root": str(tmp_path),
-        "pipeline": {
-            "symbol": "BTCUSDT",
-            "base_timeframe": "15m",
-            "upscale_timeframes": ["1h", "4h"],
-            "start_date": "2026-01-01"
-        },
-        "base_analysis": {
-            "analysis_horizon": 12,
-            "timeframes_to_analyze": ["1h"]
-        },
-        "threshold_analysis": {
-            "analysis_horizon": 24,
-            "threshold_pct": 1.5,
-            "timeframes_to_analyze": ["4h"]
-        }
-    }
-    
-    config = bind_ui_payload_to_config(payload)
-    
-    assert config.pipeline.symbol == "BTCUSDT"
-    assert config.pipeline.base_timeframe == "15m"
-    assert config.pipeline.upscale_timeframes == ["1h", "4h"]
-    assert config.base_analysis.analysis_horizon == 12
-    assert config.threshold_analysis.threshold_pct == 1.5
+def test_pipeline_execution_success(pipeline: IngestionPipeline, valid_ohlcv_data: pd.DataFrame):
+    logs = []
+    def mock_logger(msg: str):
+        logs.append(msg)
 
-def test_cli_controller_invalid_payload_raises_error():
-    invalid_payload = {
-        "pipeline": {
-            "symbol": "BTCUSDT",
-            "base_timeframe": "1h",  # Invalide, attendu 15m
-            "start_date": "2026-01-01"
-        }
-    }
-    with pytest.raises(ValueError, match="Le timeframe de base"):
-        bind_ui_payload_to_config(invalid_payload)
+    result = pipeline.execute("BTCUSDT", valid_ohlcv_data, mock_logger)
 
-def test_pipeline_executor_runs_and_fires_hooks(tmp_path: Path):
-    clear_execution_hooks()
+    assert result is not None
+    assert "BTCUSDT" in result
+    assert ".parquet" in result
+    assert any("INFO" in log for log in logs)
+    assert not pipeline.is_running()
+
+def test_pipeline_prevents_concurrent_execution(pipeline: IngestionPipeline, valid_ohlcv_data: pd.DataFrame):
+    logs = []
     
-    fired_events = []
-    def hook_listener(payload):
-        fired_events.append(payload.get("run_id"))
-        
-    register_execution_hook("on_pipeline_started", hook_listener)
-    register_execution_hook("on_ingestion_complete", hook_listener)
-    register_execution_hook("on_transformation_complete", hook_listener)
-    register_execution_hook("on_pipeline_completed", hook_listener)
+    pipeline._is_running = True
     
-    # Payload d'intégration de test avec un horizon de date court pour la rapidité d'exécution réelle
-    payload = {
-        "workspace_root": str(tmp_path),
-        "pipeline": {
-            "symbol": "BTCUSDT",
-            "base_timeframe": "15m",
-            "upscale_timeframes": ["30m"],
-            "start_date": "1 day ago UTC"  # Date très courte pour optimiser les requêtes Binance de VectorBT Pro
-        }
-    }
+    result = pipeline.execute("BTCUSDT", valid_ohlcv_data, lambda msg: logs.append(msg))
     
-    config = bind_ui_payload_to_config(payload)
-    run_dir = run_custom_analysis_flow(config)
+    assert result is None
+    assert any("already running" in log.lower() for log in logs)
+
+def test_pipeline_halts_on_validation_failure(pipeline: IngestionPipeline, valid_ohlcv_data: pd.DataFrame):
+    logs = []
+    invalid_data = valid_ohlcv_data.drop(columns=['Volume'])
     
-    assert run_dir.exists()
-    assert (run_dir / "run_manifest.json").exists()
+    result = pipeline.execute("ETHUSDT", invalid_data, lambda msg: logs.append(msg))
     
-    # Chargement du manifest final
-    with open(run_dir / "run_manifest.json", "r") as f:
-        manifest = json.load(f)
-    assert manifest["status"] == "COMPLETED"
-    
-    # Vérification du déclenchement séquentiel ordonné de l'intégralité des hooks enregistrés
-    assert len(fired_events) == 4
-    for event_run_id in fired_events:
-        assert event_run_id == config.run_id
+    assert result is None
+    assert any("missing mandatory columns" in log.lower() for log in logs)
+    assert not pipeline.is_running()
