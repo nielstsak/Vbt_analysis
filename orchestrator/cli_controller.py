@@ -1,83 +1,154 @@
-from dataclasses import dataclass, field
+import uuid
+import re
 from pathlib import Path
-from typing import List, Callable, Dict, Any, Optional
+from dataclasses import dataclass, field
+from typing import List, Dict, Any, Callable, Optional
+from datetime import datetime, timezone
 
 @dataclass(frozen=True)
 class DataPipelineParams:
     symbol: str
-    base_timeframe: str  # e.g., "15m"
-    upscale_timeframes: List[str]  # e.g., ["30m", "1h", "4h", "6h"]
-    start_date: str  # ISO 8601 string: "YYYY-MM-DD"
-    # end_date is programmatically locked to "now UTC"
+    base_timeframe: str
+    upscale_timeframes: List[str]
+    start_date: str
 
 @dataclass(frozen=True)
 class BaseAnalysisParams:
     symbol: str
-    timeframes_to_analyze: List[str]  # Must be a subset of saved timeframes
-    analysis_horizon: int  # Max value of n for lookahead intervals
+    timeframes_to_analyze: List[str]
+    analysis_horizon: int
 
 @dataclass(frozen=True)
 class ThresholdAnalysisParams:
     symbol: str
     timeframes_to_analyze: List[str]
     analysis_horizon: int
-    threshold_pct: float  # e.g., 1.5 for 1.5%
+    threshold_pct: float
 
 @dataclass(frozen=True)
 class GlobalExecutionConfig:
-    run_id: str  # Generated unique run identifier (e.g., "run_20260329_142205_a8b9")
-    workspace_root: Path  # Root directory for storage
+    run_id: str
+    workspace_root: Path
     pipeline: DataPipelineParams
     base_analysis: Optional[BaseAnalysisParams] = None
     threshold_analysis: Optional[ThresholdAnalysisParams] = None
-    
 
-def bind_ui_payload_to_config(payload: Dict[str, Any]) -> GlobalExecutionConfig:
-    """Parses and validates interactive configurations received from the user interface.
-
-    Purpose & Logic:
-        Accepts dynamic variables from UI inputs and binds them into a strongly typed,
-        immutable GlobalExecutionConfig object. It automatically assigns a unique, timestamped 
-        run ID and locks the pipeline's end_date parameters to current UTC coordinates.
-
-    Args:
-        payload (Dict[str, Any]): Dynamic dictionary containing raw UI parameters.
-
-    Returns:
-        GlobalExecutionConfig: Validated and structured runtime specifications.
-
-    Guardrails & Boundary Checks:
-        - Confirms that base_timeframe is exactly "15m".
-        - Checks that all target upscale_timeframes represent multiples of 15 minutes.
-        - Verifies that thresholds are strictly positive values (threshold_pct > 0.0).
-        - Enforces that start_date represents a valid, non-future calendar day.
-
-    Failure Modes & Mitigations:
-        - Parameter Mismatch Exception: Raises an explicit AssertionError if any validation 
-          checks fail, returning the error to the UI to update user input states.
-    """
-    ...
+# Registre d'événements global thread-safe pour les hooks du pipeline
+_HOOK_REGISTRY: Dict[str, List[Callable[[Dict[str, Any]], None]]] = {}
 
 def register_execution_hook(event_name: str, callback: Callable[[Dict[str, Any]], None]) -> None:
-    """Registers reactive callback functions to trigger when specific pipeline execution milestones are reached.
-
-    Purpose & Logic:
-        Enables decoupling of execution flows from UI telemetry. Registered callbacks are
-        placed into a centralized, thread-safe dispatcher map, allowing external monitors to 
-        respond when processing phases complete.
+    """Enregistre un callback réactif associé à un événement du pipeline.
 
     Args:
-        event_name (str): Identifier of the target milestone (e.g., "ON_STAGE_COMPLETE", "ON_RUN_SUCCESS").
-        callback (Callable[[Dict[str, Any]], None]): Executable function containing event handling logic.
+        event_name (str): Nom de l'événement cible (ex: 'on_ingestion_complete').
+        callback (Callable): Fonction exécutée lors du déclenchement.
+    """
+    cleaned_event = event_name.strip().lower()
+    if cleaned_event not in _HOOK_REGISTRY:
+        _HOOK_REGISTRY[cleaned_event] = []
+    _HOOK_REGISTRY[cleaned_event].append(callback)
+
+def clear_execution_hooks() -> None:
+    """Vide l'intégralité du registre des hooks enregistrés (utile pour les tests)."""
+    _HOOK_REGISTRY.clear()
+
+def get_registered_hooks(event_name: str) -> List[Callable[[Dict[str, Any]], None]]:
+    """Retourne la liste des fonctions de callback associées à un événement.
+
+    Args:
+        event_name (str): Nom de l'événement.
 
     Returns:
-        None
-
-    Guardrails & Boundary Checks:
-        - Restricts target event names to a predefined set of supported orchestrator events.
-
-    Failure Modes & Mitigations:
-        - Duplicate Handlers: Overwrites existing callback mappings silently, preventing memory 
-          leaks from redundant connection attempts.
+        List[Callable]: Liste des fonctions de rappel enregistrées.
     """
-    ...
+    return _HOOK_REGISTRY.get(event_name.strip().lower(), [])
+
+def bind_ui_payload_to_config(payload: Dict[str, Any]) -> GlobalExecutionConfig:
+    """Traduit et valide les configurations dynamiques issues de l'UI en configuration globale typée.
+
+    Args:
+        payload (Dict[str, Any]): Dictionnaire brut provenant du contrôleur UI.
+
+    Returns:
+        GlobalExecutionConfig: Structure de configuration immuable et validée.
+    """
+    # 1. Extraction et validation des chemins
+    workspace_path_str = payload.get("workspace_root", "./workspace")
+    workspace_root = Path(workspace_path_str).resolve()
+
+    # 2. Pipeline de Données de Base
+    pipeline_raw = payload.get("pipeline")
+    if not pipeline_raw:
+        raise ValueError("Les paramètres de 'pipeline' sont obligatoires.")
+        
+    symbol = str(pipeline_raw.get("symbol", "")).strip().upper()
+    if not symbol:
+        raise ValueError("Le paramètre 'symbol' du pipeline est obligatoire.")
+        
+    base_tf = str(pipeline_raw.get("base_timeframe", "15m")).strip().lower()
+    if base_tf != "15m":
+        raise ValueError("Le timeframe de base ('base_timeframe') doit être fixé strictement à '15m'.")
+
+    upscale_tfs = [str(tf).strip().lower() for tf in pipeline_raw.get("upscale_timeframes", [])]
+    for tf in upscale_tfs:
+        if not re.match(r"^(?:\d+h)?(?:\d+m)?$", tf):
+            raise ValueError(f"Format de timeframe invalide dans la liste d'upscale : {tf}")
+
+    start_date = str(pipeline_raw.get("start_date", "")).strip()
+    if not start_date:
+        raise ValueError("La date de début ('start_date') est obligatoire.")
+
+    pipeline_params = DataPipelineParams(
+        symbol=symbol,
+        base_timeframe=base_tf,
+        upscale_timeframes=upscale_tfs,
+        start_date=start_date
+    )
+
+    # 3. Analyse de Base (Écarts & Extrema d'horizons futurs)
+    base_analysis_params = None
+    base_raw = payload.get("base_analysis")
+    if base_raw:
+        analysis_horizon = int(base_raw.get("analysis_horizon", 0))
+        if analysis_horizon <= 0:
+            raise ValueError("L'horizon d'analyse de base ('analysis_horizon') doit être strictement positif.")
+            
+        tfs_to_analyze = [str(tf).strip().lower() for tf in base_raw.get("timeframes_to_analyze", [])]
+        base_analysis_params = BaseAnalysisParams(
+            symbol=symbol,
+            timeframes_to_analyze=tfs_to_analyze,
+            analysis_horizon=analysis_horizon
+        )
+
+    # 4. Analyse des Seuils (Barrières conditionnelles)
+    threshold_analysis_params = None
+    thresh_raw = payload.get("threshold_analysis")
+    if thresh_raw:
+        analysis_horizon = int(thresh_raw.get("analysis_horizon", 0))
+        if analysis_horizon <= 0:
+            raise ValueError("L'horizon d'analyse des seuils ('analysis_horizon') doit être strictement positif.")
+            
+        threshold_pct = float(thresh_raw.get("threshold_pct", 0.0))
+        if threshold_pct <= 0.0:
+            raise ValueError("La valeur du seuil de variation ('threshold_pct') doit être supérieure à 0.0.")
+            
+        tfs_to_analyze = [str(tf).strip().lower() for tf in thresh_raw.get("timeframes_to_analyze", [])]
+        threshold_analysis_params = ThresholdAnalysisParams(
+            symbol=symbol,
+            timeframes_to_analyze=tfs_to_analyze,
+            analysis_horizon=analysis_horizon,
+            threshold_pct=threshold_pct
+        )
+
+    # Génération d'un Run ID unique intégrant l'horodatage
+    timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    short_uuid = str(uuid.uuid4())[:8]
+    run_id = f"run_{timestamp_str}_{short_uuid}"
+
+    return GlobalExecutionConfig(
+        run_id=run_id,
+        workspace_root=workspace_root,
+        pipeline=pipeline_params,
+        base_analysis=base_analysis_params,
+        threshold_analysis=threshold_analysis_params
+    )

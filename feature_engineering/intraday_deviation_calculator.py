@@ -1,27 +1,30 @@
 import pandas as pd
 
 def calculate_intraday_candle_deviations(silver_df: pd.DataFrame) -> pd.DataFrame:
-    """Calculates relative price deviations within each candle interval.
-
-    Purpose & Logic:
-        Calculates intraday variations relative to the Open price at index $t$ 
-        to analyze typical price movements during the interval:
-        - `dev_high = (high_t / open_t) - 1.0`
-        - `dev_low = (low_t / open_t) - 1.0`
-        - `dev_close = (close_t / open_t) - 1.0`
+    """Calcule les écarts relatifs d'un intervalle de prix intra-bougie par rapport à l'ouverture.
 
     Args:
-        silver_df (pd.DataFrame): Standardized candle data.
+        silver_df (pd.DataFrame): DataFrame contenant au moins les colonnes 'open', 'high', 'low', 'close'.
 
     Returns:
-        pd.DataFrame: Original dataframe containing added deviation columns.
-
-    Guardrails & Boundary Checks:
-        - Verifies that Open prices are positive to prevent division-by-zero errors.
-        - Confirms output values align with logical rules (e.g., `dev_high >= 0.0` and `dev_low <= 0.0`).
-
-    Failure Modes & Mitigations:
-        - Missing Price Elements: Interpolates missing values or drops invalid rows 
-          to ensure calculation consistency.
+        pd.DataFrame: DataFrame enrichi des colonnes d'écarts intraday.
     """
-    ...
+    if silver_df.empty:
+        raise ValueError("Impossible de calculer des déviations sur un DataFrame vide.")
+
+    required_cols = {"open", "high", "low", "close"}
+    if not required_cols.issubset(silver_df.columns):
+        raise ValueError(f"Colonnes requises manquantes. Requis : {required_cols}")
+
+    df = silver_df.copy()
+
+    # Protection contre la division par zéro ou prix aberrants négatifs
+    open_prices = df["open"].copy()
+    open_prices = open_prices.clip(lower=1e-8)
+
+    # Calcul vectorisé des déviations intraday
+    df["dev_high"] = (df["high"] / open_prices) - 1.0
+    df["dev_low"] = (df["low"] / open_prices) - 1.0
+    df["dev_close"] = (df["close"] / open_prices) - 1.0
+
+    return df
